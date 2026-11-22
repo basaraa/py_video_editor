@@ -27,6 +27,7 @@ from modules.ui.tab_resolution import (
     build_resolution_tab,
     get_resolution_profiles,
 )
+from modules.ui.tab_upscale import build_upscale_tab
 from modules.ui.tab_subtitles import (
     build_subtitle_tab,
     get_selected_subtitle_languages,
@@ -233,6 +234,7 @@ class VideoBatchProcessor:
         build_crop_tab(self)
         build_cut_tab(self)
         build_resolution_tab(self)
+        build_upscale_tab(self)
 
         bottom = ttk.Frame(self.root, padding=8)
         bottom.pack(fill="x")

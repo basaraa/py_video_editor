@@ -124,3 +124,6 @@ Thumbs.db
 *.srt
 *.ass
 *.sup
+# Local AI upscale models
+models/*.pth
+models/*.safetensors
