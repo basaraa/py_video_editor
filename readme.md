@@ -20,7 +20,7 @@ A lightweight and powerful Python Tkinter GUI tool designed for batch and indivi
   - Integrated in-window video player and timeline slider for seeking exact frames.
   - Quick-action buttons: *Set START = current frame* and *Set END = current frame*.
 - **AI Upscale (new tab):**
-  - Upscales old / low-res videos (VHS, DVD, old cameras) to **HD 720p** or **Full HD 1080p** with lightweight Real-ESRGAN compact models (`realesr-general-x4v3` for real footage, `realesr-animevideov3` for cartoons, `2xLiveActionV1_SPAN` for old live-action DVD/TV footage, `4x-UltraSharpV2_Lite` for sharper live-action detail; all small). Some community models are non-commercial licensed (personal use only).
+  - Upscales old / low-res videos (VHS, DVD, old cameras) to **HD 720p** or **Full HD 1080p** with lightweight Real-ESRGAN compact models (`realesr-general-x4v3` for real footage, `realesr-animevideov3` and `2x_AnimeJaNai_HD_V3_Compact` for anime/cartoons, `2xLiveActionV1_SPAN` for old live-action DVD/TV footage, `4x-UltraSharpV2_Lite` for sharper live-action detail; all small). Some community models are non-commercial licensed (personal use only).
   - CUDA fp16, fully streamed (no temporary frames on disk), NVENC encode, audio/subtitles copied, anamorphic aspect ratio preserved, auto deinterlace.
   - System-load limiter (Balanced / Eco / Max) and before/after preview. Models are downloaded once into the local Hugging Face cache; custom models can be dropped into `models/`.
   - Requires PyTorch with CUDA (`spandrel`, `huggingface_hub`, `numpy` are auto-installed).

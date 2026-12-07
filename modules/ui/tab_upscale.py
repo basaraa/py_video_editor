@@ -9,11 +9,15 @@ import importlib.util
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.request
+import zipfile
 from datetime import datetime
 from tkinter import messagebox, ttk
 
@@ -44,6 +48,10 @@ LOCAL_MODEL_DIR = os.path.join(ROOT_DIR, "models")
 MODELS = {
     "Real video - realesr-general-x4v3 (recommended, ~5 MB)": ("jhj0517/realesr-general-x4v3", "realesr-general-x4v3.pth"),
     "Anime / cartoon - realesr-animevideov3 (fastest, ~2.5 MB)": ("leonelhs/realesrgan", "realesr-animevideov3.pth"),
+    "Anime / cartoon - 2x_AnimeJaNai_HD_V3_Compact (better detail, fast, ~5 MB, 2x)": (
+        "https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip",
+        "2x_AnimeJaNai_HD_V3_ModelsOnly/2x_AnimeJaNai_HD_V3_Compact.pth",
+    ),
     "Live action - 2xLiveActionV1 SPAN (old DVD/TV footage, fast, ~2 MB, 2x)": ("MonsterMMORPG/BestImageUpscalers", "2xLiveActionV1_SPAN_490000.pth"),
     "Live action - 4x-UltraSharpV2 Lite (sharper detail, slower, 4x)": ("Kim2091/UltraSharpV2", "4x-UltraSharpV2_Lite.safetensors"),
 }
@@ -63,9 +71,10 @@ _model_cache = {"path": None, "model": None, "scale": 4, "half": False}
 # ---------------------------------------------------------------- model handling
 def list_model_choices():
     choices = list(MODELS)
+    builtin_names = {os.path.basename(v[1]) for v in MODELS.values()}
     if os.path.isdir(LOCAL_MODEL_DIR):
         for f in sorted(os.listdir(LOCAL_MODEL_DIR)):
-            if f.lower().endswith((".pth", ".safetensors")):
+            if f.lower().endswith((".pth", ".safetensors")) and f not in builtin_names:
                 choices.append(f"Local: {f}")
     return choices
 
@@ -78,19 +87,36 @@ def find_cached_model(choice):
         if not path.startswith(base + os.sep) or not os.path.isfile(path):
             raise ValueError("Invalid local model path.")
         return path
-    repo, filename = MODELS[choice]
+    source, filename = MODELS[choice]
+    if source.startswith("https://"):
+        path = os.path.join(LOCAL_MODEL_DIR, os.path.basename(filename))
+        return path if os.path.isfile(path) else None
     from huggingface_hub import hf_hub_download
     try:
-        return hf_hub_download(repo, filename, local_files_only=True)
+        return hf_hub_download(source, filename, local_files_only=True)
     except Exception:
         return None
 
 
 def download_model(choice):
-    """One-time download of the selected model into the local Hugging Face cache."""
-    repo, filename = MODELS[choice]
+    """One-time download of the selected model into the local cache or models/ folder."""
+    source, filename = MODELS[choice]
+    if source.startswith("https://"):
+        os.makedirs(LOCAL_MODEL_DIR, exist_ok=True)
+        out_path = os.path.join(LOCAL_MODEL_DIR, os.path.basename(filename))
+        fd, tmp_zip = tempfile.mkstemp(suffix=".zip")
+        os.close(fd)
+        try:
+            with urllib.request.urlopen(source, timeout=60) as resp, open(tmp_zip, "wb") as f:
+                shutil.copyfileobj(resp, f)
+            with zipfile.ZipFile(tmp_zip) as zf, zf.open(filename) as src_f, open(out_path, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        finally:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+        return out_path
     from huggingface_hub import hf_hub_download
-    return hf_hub_download(repo, filename)
+    return hf_hub_download(source, filename)
 
 
 def get_model(path):
