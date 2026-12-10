@@ -2,7 +2,7 @@ import base64
 import os
 import subprocess
 
-from modules.config import even, norm_lang
+from modules.config import even, norm_lang, unique_output_path
 from modules.media_probe import subtitle_streams, supports_nvenc
 
 
@@ -58,20 +58,18 @@ def get_target_resolution(info, options):
 def quality_encoder_args(options):
     q = int(options.get("quality", 27))
     encoder = options.get("encoder", "auto")
-    if encoder in ("auto", "nvenc") and supports_nvenc():
-        return ["-c:v", "hevc_nvenc", "-preset", options.get("nvenc_preset", "p5"),
+    preset = options.get("nvenc_preset", "p5")
+    if encoder in ("auto", "nvenc") and supports_nvenc(preset=preset):
+        return ["-c:v", "hevc_nvenc", "-preset", preset,
                 "-rc", "vbr", "-cq", str(q), "-b:v", "0"]
     return ["-c:v", "libx265", "-preset", "medium", "-crf", str(q)]
 
 
 def build_video_filter(file, info, options):
     filters = []
-    cut = get_cut_for_file(file, options)
     crop = get_crop_for_file(file, info, options)
     target_w, target_h = get_target_resolution(info, options)
 
-    if cut["enabled"]:
-        filters += [f"trim=start={cut['start']:.6f}:end={cut['end']:.6f}", "setpts=PTS-STARTPTS"]
     if crop["enabled"]:
         filters.append(f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']}")
     profile_is_original = (target_w, target_h) == (info["width"], info["height"])
@@ -129,28 +127,41 @@ def get_selected_audio_streams(file, info, options):
 def build_ffmpeg_command(file, options, info, extra_converted_srts=None):
     base = os.path.splitext(file)[0]
     ext = options.get("container_format", ".mkv")
-    output = f"{base}_processed{ext}"
+    output = unique_output_path(base, "_processed", ext)
     if os.path.abspath(output) == os.path.abspath(file):
-        output = f"{base}_processed.mkv"
-
-    extra_srts = extra_converted_srts or []
-    cmd = ["ffmpeg", "-hide_banner", "-analyzeduration", "200M", "-probesize", "200M", "-i", file]
-
-    for srt_path, _ in extra_srts:
-        cmd += ["-i", srt_path]
-
-    external_srt = base + ".srt" if options.get("subtitle_insert") else None
-    if external_srt and os.path.exists(external_srt):
-        cmd += ["-i", external_srt]
+        output = unique_output_path(base, "_processed", ".mkv")
 
     audio_only = bool(options.get("audio_only"))
-
     vf = None if audio_only else build_video_filter(file, info, options)
     crop = {"enabled": False} if audio_only else get_crop_for_file(file, info, options)
     cut = {"enabled": False} if audio_only else get_cut_for_file(file, options)
     target = (info["width"], info["height"]) if audio_only else get_target_resolution(info, options)
     hdr_convert = False if audio_only else (options.get("remove_hdr") and info.get("is_hdr"))
     video_encode = False if audio_only else (options.get("video_convert") or crop["enabled"] or cut["enabled"] or target != (info["width"], info["height"]) or hdr_convert)
+    cut_active = bool(cut.get("enabled")) and not audio_only
+
+    cut_args = []
+    if cut_active:
+        cut_start = max(0.0, float(cut["start"]))
+        cut_dur = max(0.0, float(cut["end"]) - cut_start)
+        cut_args = ["-ss", f"{cut_start:.6f}", "-t", f"{cut_dur:.6f}"]
+
+    extra_srts = extra_converted_srts or []
+    cmd = ["ffmpeg", "-hide_banner", "-analyzeduration", "200M", "-probesize", "200M"]
+    if cut_active:
+        cmd += cut_args
+    cmd += ["-i", file]
+
+    for srt_path, _ in extra_srts:
+        if cut_active:
+            cmd += cut_args
+        cmd += ["-i", srt_path]
+
+    external_srt = base + ".srt" if options.get("subtitle_insert") else None
+    if external_srt and os.path.exists(external_srt):
+        if cut_active:
+            cmd += cut_args
+        cmd += ["-i", external_srt]
 
     cmd += ["-map", "0:v:0"]
     if video_encode:
@@ -167,8 +178,7 @@ def build_ffmpeg_command(file, options, info, extra_converted_srts=None):
     if selected_audio:
         for out_a_idx, a_stream in enumerate(selected_audio):
             cmd += ["-map", f"0:{a_stream['index']}"]
-            if cut["enabled"] and not audio_only:
-                cmd += [f"-filter:a:{out_a_idx}", f"atrim=start={cut['start']:.6f}:end={cut['end']:.6f},asetpts=PTS-STARTPTS"]
+            if cut_active:
                 cmd += [f"-c:a:{out_a_idx}", "aac", f"-b:a:{out_a_idx}", "192k"]
             elif options.get("audio_convert") and a_stream["codec"].lower() == "eac3" and not audio_only:
                 cmd += [f"-c:a:{out_a_idx}", "aac", f"-b:a:{out_a_idx}", "160k"]
@@ -176,7 +186,9 @@ def build_ffmpeg_command(file, options, info, extra_converted_srts=None):
                 cmd += [f"-c:a:{out_a_idx}", "copy"]
     else:
         cmd += ["-map", "0:a?"]
-        if options.get("audio_convert") and info.get("audio_codec", "").lower() == "eac3" and not audio_only:
+        if cut_active:
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+        elif options.get("audio_convert") and info.get("audio_codec", "").lower() == "eac3" and not audio_only:
             cmd += ["-c:a", "aac", "-b:a", "160k"]
         else:
             cmd += ["-c:a", "copy"]
@@ -230,14 +242,24 @@ def build_ffmpeg_command(file, options, info, extra_converted_srts=None):
     if ext.lower() in (".mkv", ".webm"):
         cmd += ["-map", "0:t?", "-c:t", "copy"]
 
-    cmd += ["-map_metadata", "0", "-y", output]
+    cmd += ["-map_metadata", "0"]
+    if cut_active:
+        cmd += ["-ss", "0", "-t", f"{cut_dur:.6f}"]
+    cmd += ["-n", output]
     return cmd
 
 
-def extract_frame_png(file, seconds, width=900):
+def extract_frame_png(file, seconds, width=900, on_process=None):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0, seconds):.3f}",
            "-i", file, "-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if r.returncode or not r.stdout:
-        raise RuntimeError(r.stderr.decode("utf-8", errors="replace").strip() or "Preview failed.")
-    return base64.b64encode(r.stdout).decode("ascii")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+    if on_process:
+        on_process(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        if on_process:
+            on_process(None)
+    if proc.returncode or not stdout:
+        raise RuntimeError(stderr.decode("utf-8", errors="replace").strip() or "Preview failed.")
+    return base64.b64encode(stdout).decode("ascii")

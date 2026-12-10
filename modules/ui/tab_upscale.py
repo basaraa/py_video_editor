@@ -21,7 +21,7 @@ import zipfile
 from datetime import datetime
 from tkinter import messagebox, ttk
 
-from modules.config import even
+from modules.config import even, unique_output_path
 from modules.media_probe import ffprobe_json, parse_fps, supports_nvenc
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -200,7 +200,7 @@ def build_output_path(src, out_h):
     src_abs = os.path.realpath(src)
     folder = os.path.dirname(src_abs)
     name = os.path.splitext(os.path.basename(src_abs))[0]
-    out = os.path.realpath(os.path.join(folder, f"{name}_upscaled_{out_h}p_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mkv"))
+    out = os.path.realpath(unique_output_path(os.path.join(folder, name), f"_upscaled_{out_h}p", ".mkv"))
     if os.path.dirname(out) != folder:
         raise ValueError("Output path escapes the source directory.")
     return out
@@ -224,11 +224,11 @@ def decoder_cmd(src, info, deinterlace, start=None, frames=None):
 
 def encoder_cmd(src, info, out_w, out_h, out_path, opts):
     q = str(int(opts["quality"]))
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-n",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", info["rate"], "-i", "pipe:0",
            "-i", src, "-map", "0:v:0",
            "-vf", "scale=out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p"]
-    if opts["encoder"] in ("auto", "nvenc") and supports_nvenc():
+    if opts["encoder"] in ("auto", "nvenc") and supports_nvenc(preset=opts["nvenc_preset"], tune="hq"):
         cmd += ["-c:v", "hevc_nvenc", "-preset", opts["nvenc_preset"], "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0"]
     else:
         cmd += ["-c:v", "libx265", "-preset", "medium", "-crf", q]
@@ -283,6 +283,48 @@ def _run_model(model, half, frames_np, out_w, out_h):
     return y
 
 
+def _put_cancellable(q, item, stop_event, abort_event):
+    while not (stop_event.is_set() or abort_event.is_set()):
+        try:
+            q.put(item, timeout=0.1)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _get_cancellable(q, stop_event, abort_event):
+    while not (stop_event.is_set() or abort_event.is_set()):
+        try:
+            return True, q.get(timeout=0.1)
+        except queue.Empty:
+            continue
+    return False, None
+
+
+def _drain_queue(q):
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
+def _terminate_process(proc, timeout=2.0):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=timeout)
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------- processing
 def upscale_file(src, opts, model_path, stop_event, on_progress):
     import numpy as np
@@ -313,29 +355,38 @@ def upscale_file(src, opts, model_path, stop_event, on_progress):
 
     in_q, out_q = queue.Queue(maxsize=batch * 3), queue.Queue(maxsize=3)
     write_error = []
+    abort_event = threading.Event()
 
     def reader():
         try:
-            while not stop_event.is_set():
+            while not (stop_event.is_set() or abort_event.is_set()):
                 buf = dec.stdout.read(frame_bytes)
                 if not buf or len(buf) < frame_bytes:
                     break
-                in_q.put(np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3))
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+                if not _put_cancellable(in_q, frame, stop_event, abort_event):
+                    break
         finally:
-            in_q.put(None)
+            try:
+                in_q.put(None, timeout=0.2)
+            except queue.Full:
+                pass
 
     def writer():
-        while True:
-            item = out_q.get()
+        while not (stop_event.is_set() or abort_event.is_set()):
+            try:
+                item = out_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
             if item is None:
                 break
-            if write_error:
-                continue
             try:
                 enc.stdin.write(item)
             except Exception as e:
-                write_error.append(str(e))
-                stop_event.set()
+                if not stop_event.is_set():
+                    write_error.append(str(e))
+                    abort_event.set()
+                break
 
     rt = threading.Thread(target=reader, daemon=True)
     wt = threading.Thread(target=writer, daemon=True)
@@ -345,59 +396,100 @@ def upscale_file(src, opts, model_path, stop_event, on_progress):
     done, t_start, finished = 0, time.perf_counter(), False
     try:
         with torch.inference_mode():
-            while not stop_event.is_set():
-                first = in_q.get()
-                if first is None:
-                    finished = True
+            while not (stop_event.is_set() or abort_event.is_set()):
+                ok, first = _get_cancellable(in_q, stop_event, abort_event)
+                if not ok or first is None:
+                    if first is None and ok:
+                        finished = True
                     break
                 frames = [first]
                 while len(frames) < batch:
-                    nxt = in_q.get()
+                    ok, nxt = _get_cancellable(in_q, stop_event, abort_event)
+                    if not ok:
+                        break
                     if nxt is None:
                         finished = True
                         break
                     frames.append(nxt)
+                if stop_event.is_set() or abort_event.is_set():
+                    break
                 t0 = time.perf_counter()
                 out = _run_model(model, half, np.stack(frames), out_w, out_h)
                 dt = time.perf_counter() - t0
-                out_q.put(out.tobytes())
+                if not _put_cancellable(out_q, out.tobytes(), stop_event, abort_event):
+                    break
                 done += len(frames)
                 elapsed = time.perf_counter() - t_start
                 on_progress(done, total, done / max(elapsed, 1e-6))
                 if finished:
                     break
                 if throttle > 0:
-                    stop_event.wait(dt * throttle)
+                    if stop_event.wait(dt * throttle):
+                        break
+    except Exception:
+        abort_event.set()
+        raise
     finally:
-        out_q.put(None)
-        wt.join()
-        try:
-            enc.stdin.close()
-        except Exception:
-            pass
-        if stop_event.is_set():
-            for p in (dec, enc):
+        aborted = stop_event.is_set() or abort_event.is_set()
+        if aborted:
+            _terminate_process(dec)
+            _terminate_process(enc)
+            _drain_queue(in_q)
+            _drain_queue(out_q)
+            for stream in (dec.stdout, enc.stdin):
                 try:
-                    p.kill()
+                    if stream:
+                        stream.close()
                 except Exception:
                     pass
-        try:
-            dec.stdout.close()
-        except Exception:
-            pass
-        dec.wait()
-        enc.wait()
+            rt.join(timeout=2.0)
+            wt.join(timeout=2.0)
+        else:
+            _put_cancellable(out_q, None, stop_event, abort_event)
+            while wt.is_alive():
+                wt.join(timeout=0.1)
+                if stop_event.is_set() or abort_event.is_set():
+                    _terminate_process(enc)
+                    _drain_queue(out_q)
+                    break
+            for stream in (enc.stdin, dec.stdout):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
+            rt.join(timeout=2.0)
+            try:
+                dec.wait(timeout=5.0)
+            except Exception:
+                _terminate_process(dec)
+            while True:
+                try:
+                    enc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if stop_event.is_set() or abort_event.is_set():
+                        _terminate_process(enc)
+                        break
 
-    cancelled = stop_event.is_set() and not write_error
-    failed = (not cancelled) and (enc.returncode != 0 or write_error or done == 0)
-    if cancelled or failed:
-        try:
-            if os.path.exists(out_path):
-                os.remove(out_path)
-        except Exception:
-            pass
-        if cancelled:
-            return "cancelled", ""
+        cleanup_needed = (
+            stop_event.is_set()
+            or abort_event.is_set()
+            or enc.returncode != 0
+            or (dec.returncode not in (0, None))
+            or bool(write_error)
+            or done == 0
+        )
+        if cleanup_needed:
+            try:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+
+    if stop_event.is_set() and not write_error and not abort_event.is_set():
+        return "cancelled", ""
+    if enc.returncode != 0 or (dec.returncode not in (0, None)) or write_error or done == 0:
         raise RuntimeError("FFmpeg failed: " + " | ".join((enc_err[-4:] + dec_err[-4:]) or write_error or ["no frames decoded"]))
     return "done", f"{w}x{h} -> {out_w}x{out_h}: {os.path.basename(out_path)}"
 

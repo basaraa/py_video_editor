@@ -43,6 +43,8 @@ class VideoBatchProcessor:
         self.root.minsize(1100, 760)
         self.files, self.info = [], {}
         self.crop_overrides, self.cut_overrides = {}, {}
+        self.global_cut = None
+        self.global_crop = None
         self.subtitle_language_vars = {}
         self.audio_language_vars = {}
         self.preview_photo = None
@@ -50,6 +52,8 @@ class VideoBatchProcessor:
         self.preview_file = None
         self.preview_job = None
         self.preview_request_id = 0
+        self.preview_proc_lock = threading.Lock()
+        self.preview_proc = None
         self.crop_drag_start_pos = None
         self.playing = False
         self.play_stop = threading.Event()
@@ -80,8 +84,8 @@ class VideoBatchProcessor:
             "crop_right": tk.StringVar(value="0"),
             "crop_top": tk.StringVar(value="0"),
             "crop_bottom": tk.StringVar(value="0"),
-            "cut_start": tk.StringVar(value="00:00:00"),
-            "cut_end": tk.StringVar(value="00:00:00"),
+            "cut_start": tk.StringVar(value="00:00:00.000"),
+            "cut_end": tk.StringVar(value="00:00:00.000"),
             "quality": tk.IntVar(value=27),
             "encoder": tk.StringVar(value="auto"),
             "nvenc_preset": tk.StringVar(value="p5"),
@@ -141,13 +145,15 @@ class VideoBatchProcessor:
                 self.file_list.insert("end", "   └ loading info...")
 
     def current_options_preview(self):
+        crop_global = dict(self.global_crop) if (self.vars["crop_enabled"].get() and self.global_crop is not None) else read_crop_fields(self, False)
+        cut_global = dict(self.global_cut) if (self.vars["cut_enabled"].get() and self.global_cut is not None) else {"enabled": self.vars["cut_enabled"].get(), "start": 0, "end": 0}
         return {
             "crop_overrides": self.crop_overrides,
             "cut_overrides": self.cut_overrides,
             "crop_enabled": self.vars["crop_enabled"].get(),
             "cut_enabled": self.vars["cut_enabled"].get(),
-            "crop_global": read_crop_fields(self, False),
-            "cut_global": {"enabled": self.vars["cut_enabled"].get(), "start": 0, "end": 0},
+            "crop_global": crop_global,
+            "cut_global": cut_global,
         }
 
     def add_files(self):
@@ -182,19 +188,23 @@ class VideoBatchProcessor:
         info = self.info[f]
         if f in self.crop_overrides:
             set_crop_fields(self, self.crop_overrides[f])
+        elif self.vars["crop_enabled"].get() and self.global_crop is not None:
+            set_crop_fields(self, self.global_crop)
         else:
             set_crop_fields(self, {"mode": self.vars["crop_mode"].get(), "left": 0, "right": 0, "top": 0, "bottom": 0})
         if f in self.cut_overrides:
             c = self.cut_overrides[f]
-            self.vars["cut_start"].set(format_time(c["start"], False))
-            self.vars["cut_end"].set(format_time(c["end"], False))
+            self.vars["cut_start"].set(format_time(c["start"], True))
+            self.vars["cut_end"].set(format_time(c["end"], True))
+        elif self.vars["cut_enabled"].get() and self.global_cut is not None:
+            self.vars["cut_start"].set(format_time(self.global_cut["start"], True))
+            self.vars["cut_end"].set(format_time(self.global_cut["end"], True))
         else:
-            self.vars["cut_start"].set("00:00:00")
-            self.vars["cut_end"].set(format_time(info["duration"], False))
+            self.vars["cut_start"].set("00:00:00.000")
+            self.vars["cut_end"].set(format_time(info["duration"], True))
         self.cut_scale.configure(to=max(0.01, info["duration"]))
         self.crop_scale.configure(to=max(0.01, info["duration"]))
-        self.cut_scale.set(0)
-        self.crop_scale.set(0)
+        self._set_sliders(0)
         self.preview_seconds = 0
         self.load_preview(0)
         update_cut_labels(self)
@@ -251,12 +261,31 @@ class VideoBatchProcessor:
         except Exception:
             return None
 
+    def _set_sliders(self, seconds):
+        self.slider_programmatic = True
+        try:
+            self.cut_scale.set(seconds)
+            self.crop_scale.set(seconds)
+        finally:
+            self.slider_programmatic = False
+
+    def _cancel_preview_process(self):
+        with self.preview_proc_lock:
+            proc = self.preview_proc
+            self.preview_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def schedule_preview(self, t):
         if self.preview_job:
             try:
                 self.root.after_cancel(self.preview_job)
             except Exception:
                 pass
+        self._cancel_preview_process()
         self.preview_request_id += 1
         request_id = self.preview_request_id
         self.preview_job = self.root.after(140, self.load_preview, t, request_id)
@@ -269,16 +298,32 @@ class VideoBatchProcessor:
         seconds = max(0, min(float(seconds), max(0, dur - 0.001)))
         self.preview_seconds = seconds
         self.preview_file = f
+        self._cancel_preview_process()
         if request_id is None:
             self.preview_request_id += 1
             request_id = self.preview_request_id
 
+        def on_proc(proc):
+            if proc is None:
+                with self.preview_proc_lock:
+                    self.preview_proc = None
+                return
+            if request_id != self.preview_request_id:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+            with self.preview_proc_lock:
+                self.preview_proc = proc
+
         def worker():
             try:
-                enc = extract_frame_png(f, seconds, 900)
+                enc = extract_frame_png(f, seconds, 900, on_process=on_proc)
                 self.root.after(0, self.show_preview, enc, seconds, f, request_id)
             except Exception as e:
-                self.root.after(0, lambda: self.preview_error(str(e)))
+                if request_id == self.preview_request_id:
+                    self.root.after(0, lambda e=e: self.preview_error(str(e)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -297,9 +342,8 @@ class VideoBatchProcessor:
         self.draw_preview(self.preview_photo)
         self.cut_time_label.configure(text=format_time(seconds))
         self.crop_time_label.configure(text=format_time(seconds))
-        self.cut_scale.set(seconds)
-        self.crop_scale.set(seconds)
-        draw_crop_overlay(self)
+        self._set_sliders(seconds)
+        draw_crop_overlay(self, redraw_base=False)
 
     def draw_preview(self, photo):
         for canvas in (self.cut_canvas, self.crop_canvas):
@@ -342,10 +386,17 @@ class VideoBatchProcessor:
         opts["audio_keep_mode"] = self.vars["audio_keep_mode"].get()
         opts["audio_filter_enabled"] = self.vars["audio_filter_enabled"].get()
         opts["audio_languages"] = sorted(get_selected_audio_languages(self))
-        opts["crop_global"] = read_crop_fields(self, True) if opts["crop_enabled"] else {"mode": "pixels", "left": 0, "right": 0, "top": 0, "bottom": 0}
+        if opts["crop_enabled"]:
+            opts["crop_global"] = dict(self.global_crop) if self.global_crop is not None else read_crop_fields(self, True)
+        else:
+            opts["crop_global"] = {"mode": "pixels", "left": 0, "right": 0, "top": 0, "bottom": 0}
         if opts["cut_enabled"]:
-            s = parse_time(opts["cut_start"])
-            e = parse_time(opts["cut_end"])
+            if self.global_cut is not None:
+                s = float(self.global_cut["start"])
+                e = float(self.global_cut["end"])
+            else:
+                s = parse_time(opts["cut_start"])
+                e = parse_time(opts["cut_end"])
             if e <= s:
                 raise ValueError("Global Cut: End must be greater than Start.")
             opts["cut_global"] = {"enabled": True, "start": s, "end": e}

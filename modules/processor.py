@@ -2,8 +2,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 
-from modules.config import norm_lang
+from modules.config import norm_lang, unique_output_path
 from modules.ffmpeg_builder import (
     build_ffmpeg_command,
     get_crop_for_file,
@@ -13,6 +14,19 @@ from modules.ffmpeg_builder import (
 )
 from modules.media_probe import subtitle_streams
 from modules.subtitles import detect_unknown_subtitle_codecs, extract_webvtt_as_srt
+
+
+def _run_ffmpeg_and_cleanup(cmd, out_path):
+    """Run an FFmpeg command and remove any partial output file on failure."""
+    try:
+        subprocess.run(cmd, check=True, shell=False)
+    except Exception:
+        try:
+            if out_path and os.path.exists(out_path):
+                os.remove(out_path)
+        except Exception:
+            pass
+        raise
 
 
 def process_batch(files, info_map, opts, on_progress=None):
@@ -49,21 +63,26 @@ def process_batch(files, info_map, opts, on_progress=None):
 
                 # 1. Subtitle extraction to separate files
                 if opts.get("extract_subs") and f.lower().endswith(".mkv"):
+                    lang_counts = Counter(s["language"] for s in all_subs)
+                    base_no_ext = os.path.splitext(f)[0]
                     for s in all_subs:
                         out_ext = {"subrip": "srt", "ass": "ass", "ssa": "ssa", "hdmv_pgs_subtitle": "sup"}.get(s["codec"], "srt")
-                        out = f"{os.path.splitext(f)[0]}.{s['language']}.{out_ext}"
+                        lang_tag = f".{s['language']}_s{s['index']}" if lang_counts[s["language"]] > 1 else f".{s['language']}"
                         matching_conv = next((tpath for tpath, s_info in converted_srts if s_info["index"] == s["index"]), None)
                         if matching_conv:
-                            shutil.copyfile(matching_conv, f"{os.path.splitext(f)[0]}.{s['language']}.srt")
+                            out = unique_output_path(base_no_ext, lang_tag, ".srt")
+                            shutil.copyfile(matching_conv, out)
                         elif s["codec"] != "none":
-                            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", f, "-map", f"0:{s['index']}", "-c:s", "copy", out]
-                            subprocess.run(cmd, check=True)
+                            out = unique_output_path(base_no_ext, lang_tag, f".{out_ext}")
+                            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-i", f, "-map", f"0:{s['index']}", "-c:s", "copy", out]
+                            _run_ffmpeg_and_cleanup(cmd, out)
 
             # 2. Audio export
             if opts.get("export_audio") and not audio_only:
                 export_a = get_selected_audio_streams(f, info, opts)
                 a_map = f"0:{export_a[0]['index']}" if export_a else "0:a:0?"
-                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", f, "-vn", "-map", a_map, "-c:a", "copy", "-y", os.path.splitext(f)[0] + "_audio.m4a"], check=True)
+                audio_out = unique_output_path(os.path.splitext(f)[0], "_audio", ".m4a")
+                _run_ffmpeg_and_cleanup(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", f, "-vn", "-map", a_map, "-c:a", "copy", "-n", audio_out], audio_out)
 
             # 3. Video processing
             if audio_only:
@@ -72,7 +91,7 @@ def process_batch(files, info_map, opts, on_progress=None):
                 # Process only if multi-track video and tracks are actually filtered
                 if len(all_audio) > 1 and len(sel_audio) != len(all_audio):
                     cmd = build_ffmpeg_command(f, opts, info)
-                    subprocess.run(cmd, check=True)
+                    _run_ffmpeg_and_cleanup(cmd, cmd[-1])
                     done += 1
             else:
                 crop = get_crop_for_file(f, info, opts)
@@ -104,7 +123,7 @@ def process_batch(files, info_map, opts, on_progress=None):
                         srts_for_video = [(p, s_inf) for p, s_inf in converted_srts if norm_lang(s_inf["language"]) in sel_langs]
 
                     cmd = build_ffmpeg_command(f, opts, info, extra_converted_srts=srts_for_video)
-                    subprocess.run(cmd, check=True)
+                    _run_ffmpeg_and_cleanup(cmd, cmd[-1])
                     done += 1
         except Exception as e:
             errors.append(f"{os.path.basename(f)}: {e}")

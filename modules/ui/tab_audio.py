@@ -88,9 +88,10 @@ def update_audio_list(app):
     ttk.Label(app.audio_lang_frame, text="Languages found in multi-audio videos:", foreground="#555").pack(anchor="w", pady=(0, 6))
     for lang in langs:
         if lang not in app.audio_language_vars:
-            app.audio_language_vars[lang] = tk.BooleanVar(value=False)
+            var = tk.BooleanVar(value=False)
+            var.trace_add("write", lambda *a: update_selected_file_audio_info(app))
+            app.audio_language_vars[lang] = var
         var = app.audio_language_vars[lang]
-        var.trace_add("write", lambda *a: update_selected_file_audio_info(app))
         count = sum(1 for f in app.files if len(app.info.get(f, {}).get("audio_streams", [])) > 1 for a in app.info.get(f, {}).get("audio_streams", []) if a["language"] == lang)
         ttk.Checkbutton(app.audio_lang_frame, text=f"{lang}  ({count} tracks in batch)", variable=var).pack(anchor="w", pady=2)
 

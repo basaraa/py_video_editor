@@ -59,7 +59,7 @@ def read_crop_fields(app, validate=True):
 
 def apply_global_crop(app):
     try:
-        read_crop_fields(app)
+        app.global_crop = read_crop_fields(app)
         app.vars["crop_enabled"].set(True)
         update_crop_result(app)
         app.refresh_list()
@@ -110,8 +110,7 @@ def on_crop_scale_click(app, event):
     t = app._slider_click_time(app.crop_scale, event, app.info[f]["duration"])
     if t is None:
         return
-    app.slider_programmatic = False
-    app.crop_scale.set(t)
+    app._set_sliders(t)
     on_crop_slider(app, t)
     return "break"
 
@@ -124,10 +123,11 @@ def on_crop_slider(app, v):
         app.schedule_preview(t)
 
 
-def draw_crop_overlay(app):
+def draw_crop_overlay(app, redraw_base=True):
     if not hasattr(app, "crop_canvas") or not app.preview_photo:
         return
-    app.draw_preview(app.preview_photo)
+    if redraw_base:
+        app.draw_preview(app.preview_photo)
     f = app.selected_file()
     info = app.info.get(f) if f else None
     if not info:

@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from datetime import datetime
 
 VIDEO_EXTENSIONS = {".mkv", ".avi", ".mp4", ".mov", ".m4v", ".ts", ".m2ts", ".webm"}
 
@@ -105,3 +106,16 @@ def even(n):
     """Round integer down to nearest even number."""
     n = int(n)
     return n if n % 2 == 0 else n - 1
+
+
+def unique_output_path(base_without_ext, suffix, ext, timestamp=None):
+    """Generate a non-colliding timestamped output path."""
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+    candidate = f"{base_without_ext}{suffix}_{ts}{ext}"
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = f"{base_without_ext}{suffix}_{ts}_{counter}{ext}"
+        counter += 1
+    return candidate

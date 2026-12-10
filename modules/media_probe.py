@@ -138,17 +138,33 @@ def get_media_info(file):
     }
 
 
-def supports_nvenc():
-    """Check whether ffmpeg supports NVIDIA hevc_nvenc hardware encoding."""
+_nvenc_cache = {}
+
+
+def supports_nvenc(preset="p5", tune=None, force_refresh=False):
+    """Check whether ffmpeg can actually encode with NVIDIA hevc_nvenc at runtime."""
+    key = (preset, tune)
+    if not force_refresh and key in _nvenc_cache:
+        return _nvenc_cache[key]
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04",
+        "-frames:v", "1", "-pix_fmt", "yuv420p",
+        "-c:v", "hevc_nvenc", "-preset", str(preset),
+    ]
+    if tune:
+        cmd += ["-tune", str(tune)]
+    cmd += ["-rc", "vbr", "-cq", "28", "-b:v", "0", "-f", "null", "-"]
     try:
         r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            shell=False,
+            timeout=15,
         )
-        return "hevc_nvenc" in r.stdout
+        ok = r.returncode == 0
     except Exception:
-        return False
+        ok = False
+    _nvenc_cache[key] = ok
+    return ok
